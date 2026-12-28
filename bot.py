@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-philisteps bot — 7-Second Auto-Delete Funnel + 12h Followup + Global Promo + Upstash Redis
+philisteps bot — 7s Auto-Delete Funnel + 12h Followup + Editable Promo Blast + Upstash Redis
 """
 
 import asyncio
@@ -30,7 +30,6 @@ TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not TOKEN:
     raise SystemExit("BOT_TOKEN env var not set")
 
-# Added 8048582254 and 6668205975 to the list of admins
 ADMIN_IDS = {
     8048582254,
     6668205975,
@@ -41,7 +40,11 @@ REGISTER_URL = "https://qtfeh.777haha.cloud/register.html"
 
 SEED_FILE = "seed_users.json"
 USERS_FILE = "users.json"
+PROMOS_FILE = "promos.json"
+
 USERS_KEY = "philisteps:users"
+PROMOS_KEY = "philisteps:promos"
+PROMO_IDX_KEY = "philisteps:promo_idx"
 
 BROADCAST_DELAY = 0.3
 PROMO_INTERVAL_SECONDS = 5 * 3600
@@ -104,24 +107,23 @@ FUNNEL_TEXTS = {
     }
 }
 
-PROMO_MESSAGES = [
-    "Have you registered yet? It only takes a minute to unlock your 50,000 pesos shot!",
-    "Have you spun the wheel today? Your luck could change in one spin!",
-    "50,000 pesos is still waiting for you. One click could change everything.",
-    "Players are winning right now — don't miss tonight's hot streaks!",
-    "⏰ Quick reminder: your 50,000 pesos bonus is still available. Tap below to claim it!",
-    "Ready to play like a pro? Register now and I'll send you the winning game.",
-    "Your free entry hasn't been used yet — 50,000 pesos could be yours today!",
-    "Didn't you want to win today? One tap is all it takes to get started.",
+DEFAULT_PROMO_MESSAGES = [
+    {"type": "text", "text": "Have you registered yet? It only takes a minute to unlock your 50,000 pesos shot!"},
+    {"type": "text", "text": "Have you spun the wheel today? Your luck could change in one spin!"},
+    {"type": "text", "text": "50,000 pesos is still waiting for you. One click could change everything."},
+    {"type": "text", "text": "Players are winning right now — don't miss tonight's hot streaks!"},
+    {"type": "text", "text": "⏰ Quick reminder: your 50,000 pesos bonus is still available. Tap below to claim it!"},
+    {"type": "text", "text": "Ready to play like a pro? Register now and I'll send you the winning game."},
+    {"type": "text", "text": "Your free entry hasn't been used yet — 50,000 pesos could be yours today!"},
+    {"type": "text", "text": "Didn't you want to win today? One tap is all it takes to get started."},
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
-# User persistence (Upstash Redis + Local Fallback/Migration)
+# Upstash Persistence: Users
 # ─────────────────────────────────────────────────────────────────────────────
 def load_all_users() -> dict:
     users = {}
 
-    # 1. Try Upstash Redis first
     if redis is not None:
         try:
             data = redis.get(USERS_KEY)
@@ -136,9 +138,8 @@ def load_all_users() -> dict:
                     logger.info("Loaded %d users from Upstash Redis", len(users))
                     return users
         except Exception as e:
-            logger.warning("Could not read from Upstash Redis: %s", e)
+            logger.warning("Could not read users from Upstash Redis: %s", e)
 
-    # 2. Fallback to local seed/users files (first run or migration)
     local_users = {}
     for path in (SEED_FILE, USERS_FILE):
         try:
@@ -157,15 +158,12 @@ def load_all_users() -> dict:
 def save_users(users: dict) -> None:
     payload = json.dumps(users, ensure_ascii=False)
 
-    # 1. Save to Upstash Redis
     if redis is not None:
         try:
             redis.set(USERS_KEY, payload)
-            logger.info("Saved %d users to Upstash Redis", len(users))
         except Exception as e:
             logger.warning("Could not save users to Upstash Redis: %s", e)
 
-    # 2. Optional local backup (ephemeral on Render, but useful locally)
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
             f.write(payload)
@@ -202,6 +200,82 @@ def is_admin_user(user_id: int, context=None) -> bool:
         if rec and rec.get("is_admin"):
             return True
     return False
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Upstash Persistence: Promos
+# ─────────────────────────────────────────────────────────────────────────────
+def load_promos() -> list:
+    if redis is not None:
+        try:
+            data = redis.get(PROMOS_KEY)
+            if data:
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8")
+                if isinstance(data, str):
+                    parsed = json.loads(data)
+                elif isinstance(data, list):
+                    parsed = data
+                else:
+                    parsed = []
+                if isinstance(parsed, list) and parsed:
+                    logger.info("Loaded %d promos from Upstash Redis", len(parsed))
+                    return parsed
+        except Exception as e:
+            logger.warning("Could not read promos from Upstash Redis: %s", e)
+
+    # Local fallback
+    try:
+        if os.path.exists(PROMOS_FILE):
+            with open(PROMOS_FILE, encoding="utf-8") as f:
+                parsed = json.load(f)
+            if isinstance(parsed, list) and parsed:
+                save_promos(parsed)
+                return parsed
+    except Exception as e:
+        logger.warning("Could not read %s: %s", PROMOS_FILE, e)
+
+    return [dict(p) for p in DEFAULT_PROMO_MESSAGES]
+
+
+def save_promos(promos: list) -> None:
+    payload = json.dumps(promos, ensure_ascii=False)
+    if redis is not None:
+        try:
+            redis.set(PROMOS_KEY, payload)
+        except Exception as e:
+            logger.warning("Could not save promos to Upstash Redis: %s", e)
+    try:
+        with open(PROMOS_FILE, "w", encoding="utf-8") as f:
+            f.write(payload)
+    except Exception as e:
+        logger.warning("Could not write %s: %s", PROMOS_FILE, e)
+
+
+def get_promos(context) -> list:
+    if "promos" not in context.application.bot_data:
+        context.application.bot_data["promos"] = load_promos()
+    return context.application.bot_data["promos"]
+
+
+def load_promo_idx() -> int:
+    if redis is not None:
+        try:
+            val = redis.get(PROMO_IDX_KEY)
+            if val is not None:
+                if isinstance(val, bytes):
+                    val = val.decode("utf-8")
+                return int(val)
+        except Exception:
+            pass
+    return 0
+
+
+def save_promo_idx(idx: int) -> None:
+    if redis is not None:
+        try:
+            redis.set(PROMO_IDX_KEY, str(idx))
+        except Exception:
+            pass
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Auto-Delete Helper (7 Seconds)
@@ -477,6 +551,9 @@ def _build_admin_page(users, page):
         InlineKeyboardButton("📋 Full list", callback_data="admin_full"),
     ])
     buttons.append([
+        InlineKeyboardButton("✏️ Edit Promo Blast", callback_data="admin_edit_promo")
+    ])
+    buttons.append([
         InlineKeyboardButton("📢 Send Next Promo Blast", callback_data="admin_send_promo")
     ])
     buttons.append([InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")])
@@ -551,26 +628,49 @@ async def notify_admin_new_user(context, user):
 
 async def send_global_promo(context):
     users = get_users(context)
+    promos = get_promos(context)
+    if not promos:
+        return
+
     idx = context.application.bot_data.get("promo_global_idx", 0)
-    msg = PROMO_MESSAGES[idx % len(PROMO_MESSAGES)]
-    context.application.bot_data["promo_global_idx"] = idx + 1
+    promo = promos[idx % len(promos)]
+    idx += 1
+    context.application.bot_data["promo_global_idx"] = idx
+    save_promo_idx(idx)
 
     sent = failed = 0
     for uid in list(users.keys()):
         try:
-            await context.bot.send_message(chat_id=int(uid), text=msg, reply_markup=promo_keyboard())
+            if promo.get("type") == "photo":
+                await context.bot.send_photo(
+                    chat_id=int(uid),
+                    photo=promo["photo"],
+                    caption=promo.get("caption", ""),
+                    reply_markup=promo_keyboard(),
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=int(uid),
+                    text=promo.get("text", ""),
+                    reply_markup=promo_keyboard(),
+                )
             sent += 1
         except Exception:
             failed += 1
         await asyncio.sleep(0.3)
 
-    logger.info("Promo #%d sent to %d (failed %d)", idx + 1, sent, failed)
+    logger.info("Promo #%d sent to %d (failed %d)", idx, sent, failed)
 
 
 def schedule_global_promo(job_queue):
     for job in job_queue.get_jobs_by_name(GLOBAL_PROMO_JOB_NAME):
         job.schedule_removal()
-    job_queue.run_repeating(send_global_promo, interval=PROMO_INTERVAL_SECONDS, first=PROMO_START_DELAY, name=GLOBAL_PROMO_JOB_NAME)
+    job_queue.run_repeating(
+        send_global_promo,
+        interval=PROMO_INTERVAL_SECONDS,
+        first=PROMO_START_DELAY,
+        name=GLOBAL_PROMO_JOB_NAME,
+    )
 
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -623,6 +723,167 @@ async def cb_admin_send_promo(update: Update, context: ContextTypes.DEFAULT_TYPE
     await send_global_promo(context)
     await q.message.reply_text("✅ Promo blast sent to all users!")
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Edit Promo Blast Flow
+# ─────────────────────────────────────────────────────────────────────────────
+async def cb_admin_edit_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(update.effective_user.id, context):
+        await q.answer("Not authorised")
+        return
+    await q.answer()
+
+    promos = get_promos(context)
+    context.application.bot_data.setdefault("promo_edit_state", {})[q.from_user.id] = {"mode": "waiting"}
+
+    await q.message.reply_text(
+        f"✏️ <b>Edit Promo Blast</b>\n\n"
+        f"Current saved promos: <b>{len(promos)}</b>\n\n"
+        f"Send me the new promo now:\n"
+        f"• <b>Photo + caption</b> (image + text together), OR\n"
+        f"• <b>Photo first</b>, then send the text next, OR\n"
+        f"• <b>Text only</b>.\n\n"
+        f"Send /cancel to abort.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cb_promo_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(update.effective_user.id, context):
+        await q.answer("Not authorised")
+        return
+
+    pending = context.application.bot_data.get("promo_pending", {}).pop(q.from_user.id, None)
+    if not pending:
+        await q.answer("No pending promo found. Try again.", show_alert=True)
+        return
+
+    action = q.data.replace("promo_action_", "")
+    promos = get_promos(context)
+
+    if action == "add":
+        promos.append(pending)
+        save_promos(promos)
+        context.application.bot_data["promos"] = promos
+        await q.answer("Added to series ✅")
+        await q.message.reply_text(f"✅ Promo added. Total promos: {len(promos)}")
+
+    elif action == "replace_next":
+        idx = context.application.bot_data.get("promo_global_idx", 0) % max(1, len(promos))
+        if promos:
+            promos[idx] = pending
+        else:
+            promos.append(pending)
+        save_promos(promos)
+        context.application.bot_data["promos"] = promos
+        await q.answer("Next promo replaced ✅")
+        await q.message.reply_text(f"✅ Replaced promo at slot #{idx + 1}.")
+
+    elif action == "replace_all":
+        promos = [pending]
+        save_promos(promos)
+        context.application.bot_data["promos"] = promos
+        context.application.bot_data["promo_global_idx"] = 0
+        save_promo_idx(0)
+        await q.answer("Series replaced ✅")
+        await q.message.reply_text("✅ Entire promo series replaced with this new promo.")
+
+    elif action == "send_now":
+        promos = [pending] + promos
+        save_promos(promos)
+        context.application.bot_data["promos"] = promos
+        context.application.bot_data["promo_global_idx"] = 0
+        save_promo_idx(0)
+        await q.answer("Sending now 🚀")
+        await q.message.reply_text("🚀 Blasting this promo to all users now...")
+        await send_global_promo(context)
+
+
+async def handle_admin_payloads(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    if not is_admin_user(user_id, context):
+        return
+
+    # 1. Promo edit state
+    edit_states = context.application.bot_data.get("promo_edit_state", {})
+    state = edit_states.get(user_id)
+
+    if state:
+        msg = update.message
+
+        # Photo received
+        if msg.photo:
+            file_id = msg.photo[-1].file_id
+            caption = (msg.caption or "").strip()
+            if caption:
+                await _preview_promo(update, context, {
+                    "type": "photo",
+                    "photo": file_id,
+                    "caption": caption,
+                })
+                edit_states.pop(user_id, None)
+            else:
+                state["mode"] = "waiting_caption"
+                state["photo"] = file_id
+                await msg.reply_text("📷 Photo received. Now send the <b>text caption</b> for this promo (or /cancel):", parse_mode=ParseMode.HTML)
+            return
+
+        # Text received
+        text = (msg.text or "").strip()
+        if text:
+            if state.get("mode") == "waiting_caption" and state.get("photo"):
+                await _preview_promo(update, context, {
+                    "type": "photo",
+                    "photo": state["photo"],
+                    "caption": text,
+                })
+                edit_states.pop(user_id, None)
+            else:
+                await _preview_promo(update, context, {
+                    "type": "text",
+                    "text": text,
+                })
+                edit_states.pop(user_id, None)
+            return
+
+        await msg.reply_text("Please send a photo or text message. /cancel to abort.")
+        return
+
+    # 2. Broadcast payload
+    if context.application.bot_data.get("awaiting_broadcast") == chat_id:
+        await handle_broadcast_payload(update, context)
+
+
+async def _preview_promo(update, context, promo: dict):
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("➕ Add to Series", callback_data="promo_action_add"),
+            InlineKeyboardButton("♻️ Replace Next", callback_data="promo_action_replace_next"),
+        ],
+        [
+            InlineKeyboardButton("🔁 Replace Entire Series", callback_data="promo_action_replace_all"),
+            InlineKeyboardButton("🚀 Send Immediately", callback_data="promo_action_send_now"),
+        ],
+    ])
+
+    context.application.bot_data.setdefault("promo_pending", {})[update.effective_user.id] = promo
+
+    if promo["type"] == "photo":
+        await update.message.reply_photo(
+            photo=promo["photo"],
+            caption=f"👀 <b>Preview</b>\n\n{promo.get('caption', '')}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+    else:
+        await update.message.reply_text(
+            f"👀 <b>Preview</b>\n\n{promo.get('text', '')}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context):
@@ -638,7 +899,8 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context):
         return
     context.application.bot_data.pop("awaiting_broadcast", None)
-    await update.message.reply_text("Broadcast cancelled.")
+    context.application.bot_data.get("promo_edit_state", {}).pop(update.effective_user.id, None)
+    await update.message.reply_text("Cancelled.")
 
 
 async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -676,7 +938,9 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_startup(app: Application):
     users = load_all_users()
     app.bot_data["users"] = users
-    logger.info("Loaded %d users into memory at startup", len(users))
+    app.bot_data["promos"] = load_promos()
+    app.bot_data["promo_global_idx"] = load_promo_idx()
+    logger.info("Loaded %d users and %d promos at startup", len(users), len(app.bot_data["promos"]))
     schedule_global_promo(app.job_queue)
 
 
@@ -701,13 +965,15 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
     app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
     app.add_handler(CallbackQueryHandler(cb_admin_send_promo, pattern="^admin_send_promo$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_edit_promo, pattern="^admin_edit_promo$"))
+    app.add_handler(CallbackQueryHandler(cb_promo_action, pattern="^promo_action_"))
 
     app.add_handler(CallbackQueryHandler(cb_funnel_yes, pattern="^funnel_yes_"))
     app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no_"))
     app.add_handler(CallbackQueryHandler(cb_funnel_found, pattern="^funnel_found_"))
     app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern="^reminder_play$"))
 
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_admin_payloads))
     app.add_error_handler(error_handler)
 
     logger.info("Startup grace: sleeping %ds", STARTUP_GRACE_SECONDS)
