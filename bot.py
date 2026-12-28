@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-philisteps bot — 7-Second Auto-Delete Funnel + 12h Followup + Global Promo
+philisteps bot — 7-Second Auto-Delete Funnel + 12h Followup + Global Promo + Upstash Redis
 """
 
 import asyncio
@@ -21,6 +21,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from upstash_redis import Redis
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config
@@ -29,7 +30,7 @@ TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not TOKEN:
     raise SystemExit("BOT_TOKEN env var not set")
 
-# Added 6668205975 to the list of admins
+# Added 8048582254 and 6668205975 to the list of admins
 ADMIN_IDS = {
     8048582254,
     6668205975,
@@ -40,6 +41,7 @@ REGISTER_URL = "https://qtfeh.777haha.cloud/register.html"
 
 SEED_FILE = "seed_users.json"
 USERS_FILE = "users.json"
+USERS_KEY = "philisteps:users"
 
 BROADCAST_DELAY = 0.3
 PROMO_INTERVAL_SECONDS = 5 * 3600
@@ -59,6 +61,16 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("philisteps")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Upstash Redis Setup
+# ─────────────────────────────────────────────────────────────────────────────
+try:
+    redis = Redis.from_env()
+    logger.info("Upstash Redis client initialized successfully.")
+except Exception as e:
+    redis = None
+    logger.error("Failed to initialize Upstash Redis: %s", e)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Texts
@@ -104,30 +116,68 @@ PROMO_MESSAGES = [
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
-# User persistence
+# User persistence (Upstash Redis + Local Fallback/Migration)
 # ─────────────────────────────────────────────────────────────────────────────
 def load_all_users() -> dict:
     users = {}
+
+    # 1. Try Upstash Redis first
+    if redis is not None:
+        try:
+            data = redis.get(USERS_KEY)
+            if data:
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8")
+                if isinstance(data, str):
+                    users = json.loads(data)
+                elif isinstance(data, dict):
+                    users = data
+                if users:
+                    logger.info("Loaded %d users from Upstash Redis", len(users))
+                    return users
+        except Exception as e:
+            logger.warning("Could not read from Upstash Redis: %s", e)
+
+    # 2. Fallback to local seed/users files (first run or migration)
+    local_users = {}
     for path in (SEED_FILE, USERS_FILE):
         try:
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as f:
-                    users.update(json.load(f))
+                    local_users.update(json.load(f))
         except Exception as e:
             logger.warning("Could not read %s: %s", path, e)
-    return users
+
+    if local_users:
+        logger.info("Loaded %d users from local files — migrating to Upstash...", len(local_users))
+        save_users(local_users)
+    return local_users
+
 
 def save_users(users: dict) -> None:
+    payload = json.dumps(users, ensure_ascii=False)
+
+    # 1. Save to Upstash Redis
+    if redis is not None:
+        try:
+            redis.set(USERS_KEY, payload)
+            logger.info("Saved %d users to Upstash Redis", len(users))
+        except Exception as e:
+            logger.warning("Could not save users to Upstash Redis: %s", e)
+
+    # 2. Optional local backup (ephemeral on Render, but useful locally)
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(users, f, indent=2, ensure_ascii=False)
+            f.write(payload)
     except Exception as e:
         logger.warning("Could not write %s: %s", USERS_FILE, e)
+
 
 def get_users(context) -> dict:
     if "users" not in context.application.bot_data:
         context.application.bot_data["users"] = load_all_users()
     return context.application.bot_data["users"]
+
 
 def register_user(context, user, is_admin=False):
     users = get_users(context)
@@ -141,6 +191,7 @@ def register_user(context, user, is_admin=False):
     }
     save_users(users)
     return users[uid]
+
 
 def is_admin_user(user_id: int, context=None) -> bool:
     if user_id in ADMIN_IDS:
@@ -162,6 +213,7 @@ async def delete_msg_job(context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
+
 def auto_delete(context, chat_id, message_id, delay=7):
     context.job_queue.run_once(
         delete_msg_job, when=delay, chat_id=chat_id, data=message_id
@@ -176,8 +228,8 @@ async def send_12h_followup(context: ContextTypes.DEFAULT_TYPE):
     users = get_users(context)
     user = users.get(str(chat_id), {})
     lang = user.get("lang", "en")
-    t = FUNNEL_TEXTS[lang]
-    
+    t = FUNNEL_TEXTS.get(lang, FUNNEL_TEXTS["en"])
+
     try:
         await context.bot.send_message(
             chat_id=chat_id,
@@ -191,10 +243,11 @@ async def send_12h_followup(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"Followup error for {chat_id}: {e}")
 
+
 def start_12h_followup(context, chat_id):
     for job in context.job_queue.get_jobs_by_name(f"followup_{chat_id}"):
         job.schedule_removal()
-        
+
     context.job_queue.run_repeating(
         send_12h_followup,
         interval=FOLLOWUP_INTERVAL_SECONDS,
@@ -208,18 +261,18 @@ def start_12h_followup(context, chat_id):
 # ─────────────────────────────────────────────────────────────────────────────
 async def run_funnel(chat_id, lang, context):
     t = FUNNEL_TEXTS[lang]
-    
+
     m1 = await context.bot.send_message(chat_id, t["welcome"])
     auto_delete(context, chat_id, m1.message_id, 7)
     await asyncio.sleep(2)
-    
+
     m2 = await context.bot.send_message(
         chat_id, t["prompt_reg"],
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
     )
     auto_delete(context, chat_id, m2.message_id, 7)
     await asyncio.sleep(4)
-    
+
     await context.bot.send_message(
         chat_id, t["checkpoint"],
         reply_markup=InlineKeyboardMarkup([
@@ -228,12 +281,14 @@ async def run_funnel(chat_id, lang, context):
         ])
     )
 
+
 async def timeout_lang(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     chat_id = job.chat_id
     if context.chat_data.get("lang_chosen"):
         return
     await run_funnel(chat_id, "en", context)
+
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -258,35 +313,41 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     context.job_queue.run_once(timeout_lang, when=20, chat_id=user.id, name=f"lang_{user.id}")
 
+
 async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     lang = "en" if q.data == "lang_en" else "tl"
-    
+
     context.chat_data["lang_chosen"] = True
     for job in context.job_queue.get_jobs_by_name(f"lang_{q.from_user.id}"):
         job.schedule_removal()
-        
+
     users = get_users(context)
     uid = str(q.from_user.id)
     if uid in users:
         users[uid]["lang"] = lang
         save_users(users)
 
-    try: await q.message.delete()
-    except Exception: pass
-    
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+
     await run_funnel(q.from_user.id, lang, context)
+
 
 async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
-    
-    try: await q.message.delete()
-    except Exception: pass
-    
+
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+
     try:
         m = await context.bot.send_photo(
             chat_id=q.from_user.id,
@@ -307,23 +368,26 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         auto_delete(context, q.from_user.id, m.message_id, 7)
 
+
 async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
-    
-    try: await q.message.delete()
-    except Exception: pass
-    
+
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+
     m1 = await context.bot.send_message(
         q.from_user.id, t["chance_reg"],
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
     )
     auto_delete(context, q.from_user.id, m1.message_id, 7)
-    
+
     await asyncio.sleep(4)
-    
+
     await context.bot.send_message(
         q.from_user.id, t["checkpoint"],
         reply_markup=InlineKeyboardMarkup([
@@ -332,19 +396,23 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
     )
 
+
 async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
-    
-    try: await q.message.delete()
-    except Exception: pass
-    
+
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+
     await context.bot.send_message(q.from_user.id, t["god_mode"])
-    
+
     for job in context.job_queue.get_jobs_by_name(f"followup_{q.from_user.id}"):
         job.schedule_removal()
+
 
 async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -357,13 +425,14 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Promo & Admin 
+# Promo & Admin
 # ─────────────────────────────────────────────────────────────────────────────
 def promo_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Click here to register", url=REGISTER_URL)],
         [InlineKeyboardButton("Play now", callback_data="reminder_play")],
     ])
+
 
 def _format_user_line(i, uid, u):
     if u.get("username"):
@@ -376,8 +445,10 @@ def _format_user_line(i, uid, u):
     tag = " [ADMIN]" if is_adm else ""
     return f"{i}. {username} — <code>{uid}</code> — {name} — lang: {lang}{tag}"
 
+
 def _ordered(users):
     return sorted(users.items(), key=lambda kv: (kv[1].get("is_admin") or int(kv[0]) in ADMIN_IDS), reverse=True)
+
 
 def _build_admin_page(users, page):
     ordered = _ordered(users)
@@ -399,18 +470,19 @@ def _build_admin_page(users, page):
         nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"admin_page_{page+1}"))
 
     buttons = []
-    if nav: buttons.append(nav)
+    if nav:
+        buttons.append(nav)
     buttons.append([
         InlineKeyboardButton("🔄 Refresh", callback_data=f"admin_page_{page}"),
         InlineKeyboardButton("📋 Full list", callback_data="admin_full"),
     ])
-    
     buttons.append([
         InlineKeyboardButton("📢 Send Next Promo Blast", callback_data="admin_send_promo")
     ])
     buttons.append([InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")])
-    
+
     return text, InlineKeyboardMarkup(buttons)
+
 
 async def send_admin_panel(update, context, page=1, edit=False):
     try:
@@ -423,11 +495,13 @@ async def send_admin_panel(update, context, page=1, edit=False):
         try:
             await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
-        except Exception: pass
+        except Exception:
+            pass
     if update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     else:
         await context.bot.send_message(update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
 
 def _chunk_users(users):
     chunks, current, current_len = [], [], 0
@@ -435,11 +509,15 @@ def _chunk_users(users):
         line = _format_user_line(i, uid, u)
         ll = len(line) + 1
         if current and current_len + ll > TG_SAFE_CHUNK:
-            chunks.append(current); current, current_len = [line], ll
+            chunks.append(current)
+            current, current_len = [line], ll
         else:
-            current.append(line); current_len += ll
-    if current: chunks.append(current)
+            current.append(line)
+            current_len += ll
+    if current:
+        chunks.append(current)
     return chunks
+
 
 async def send_full_list(update, context):
     users = get_users(context)
@@ -450,22 +528,26 @@ async def send_full_list(update, context):
         header = f"<strong>Users — part {i}/{len(chunks)}</strong>\n\n"
         try:
             await context.bot.send_message(chat_id, header + "\n".join(lines), parse_mode=ParseMode.HTML)
-        except Exception: pass
+        except Exception:
+            pass
         await asyncio.sleep(0.5)
 
+
 async def notify_admin_new_user(context, user):
-    if user.id in ADMIN_IDS: return
+    if user.id in ADMIN_IDS:
+        return
     uname = f"@{user.username}" if user.username else "(no username)"
     name = user.full_name or "(no name)"
     ts = datetime.now(PH_TZ).strftime("%Y-%m-%d %H:%M:%S")
     try:
-        # Notify the primary admin (first in the set)
         await context.bot.send_message(
             list(ADMIN_IDS)[0],
             f"🆕 <strong>New user started the bot</strong>\n\n🆔 ID: <code>{user.id}</code>\n👤 Username: {uname}\n📝 Name: {name}\n🕐 Time: {ts}",
             parse_mode=ParseMode.HTML,
         )
-    except Exception: pass
+    except Exception:
+        pass
+
 
 async def send_global_promo(context):
     users = get_users(context)
@@ -484,63 +566,87 @@ async def send_global_promo(context):
 
     logger.info("Promo #%d sent to %d (failed %d)", idx + 1, sent, failed)
 
+
 def schedule_global_promo(job_queue):
     for job in job_queue.get_jobs_by_name(GLOBAL_PROMO_JOB_NAME):
         job.schedule_removal()
     job_queue.run_repeating(send_global_promo, interval=PROMO_INTERVAL_SECONDS, first=PROMO_START_DELAY, name=GLOBAL_PROMO_JOB_NAME)
+
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context):
         return
     await send_admin_panel(update, context, page=1)
 
+
 async def cb_admin_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised"); return
+        await q.answer("Not authorised")
+        return
     await q.answer()
-    try: page = int(q.data.replace("admin_page_", ""))
-    except ValueError: page = 1
+    try:
+        page = int(q.data.replace("admin_page_", ""))
+    except ValueError:
+        page = 1
     await send_admin_panel(update, context, page=page, edit=True)
+
 
 async def cb_admin_full(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised"); return
+        await q.answer("Not authorised")
+        return
     await q.answer()
     await send_full_list(update, context)
+
 
 async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised"); return
+        await q.answer("Not authorised")
+        return
     await q.answer()
-    try: await q.message.delete()
-    except Exception: pass
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
     await run_funnel(q.from_user.id, "en", context)
+
 
 async def cb_admin_send_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised"); return
+        await q.answer("Not authorised")
+        return
     await q.answer("Starting promo blast...")
     await send_global_promo(context)
     await q.message.reply_text("✅ Promo blast sent to all users!")
 
+
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin_user(update.effective_user.id, context): return
+    if not is_admin_user(update.effective_user.id, context):
+        return
     context.application.bot_data["awaiting_broadcast"] = update.effective_chat.id
-    await update.message.reply_text("📢 <b>Broadcast mode</b>\n\nSend the message you want to broadcast to all users. /cancel to abort.", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        "📢 <b>Broadcast mode</b>\n\nSend the message you want to broadcast to all users. /cancel to abort.",
+        parse_mode=ParseMode.HTML
+    )
+
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin_user(update.effective_user.id, context): return
+    if not is_admin_user(update.effective_user.id, context):
+        return
     context.application.bot_data.pop("awaiting_broadcast", None)
     await update.message.reply_text("Broadcast cancelled.")
 
+
 async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = context.application.bot_data.get("awaiting_broadcast")
-    if not chat_id or update.effective_chat.id != chat_id: return
-    if not is_admin_user(update.effective_user.id, context): return
+    if not chat_id or update.effective_chat.id != chat_id:
+        return
+    if not is_admin_user(update.effective_user.id, context):
+        return
 
     context.application.bot_data.pop("awaiting_broadcast", None)
     users = get_users(context)
@@ -554,7 +660,11 @@ async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT
             failed += 1
         await asyncio.sleep(BROADCAST_DELAY)
 
-    await update.message.reply_text(f"✅ <b>Broadcast complete</b>\n\n📤 Total: <b>{total}</b>\n✅ Delivered: <b>{delivered}</b>\n❌ Failed: <b>{failed}</b>", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        f"✅ <b>Broadcast complete</b>\n\n📤 Total: <b>{total}</b>\n✅ Delivered: <b>{delivered}</b>\n❌ Failed: <b>{failed}</b>",
+        parse_mode=ParseMode.HTML
+    )
+
 
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(context.error, Conflict):
@@ -562,31 +672,41 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         logger.error("Update %s error %s", update, context.error, exc_info=context.error)
 
+
 async def on_startup(app: Application):
     users = load_all_users()
     app.bot_data["users"] = users
     logger.info("Loaded %d users into memory at startup", len(users))
     schedule_global_promo(app.job_queue)
 
+
 def main():
-    app = (Application.builder().token(TOKEN).post_init(on_startup).connect_timeout(30).read_timeout(30).write_timeout(30).build())
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(on_startup)
+        .connect_timeout(30)
+        .read_timeout(30)
+        .write_timeout(30)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
-    
+
     app.add_handler(CallbackQueryHandler(cb_lang, pattern="^lang_"))
     app.add_handler(CallbackQueryHandler(cb_admin_page, pattern=r"^admin_page_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
     app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
     app.add_handler(CallbackQueryHandler(cb_admin_send_promo, pattern="^admin_send_promo$"))
-    
+
     app.add_handler(CallbackQueryHandler(cb_funnel_yes, pattern="^funnel_yes_"))
     app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no_"))
     app.add_handler(CallbackQueryHandler(cb_funnel_found, pattern="^funnel_found_"))
     app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern="^reminder_play$"))
-    
+
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload))
     app.add_error_handler(error_handler)
 
@@ -594,6 +714,7 @@ def main():
     time.sleep(STARTUP_GRACE_SECONDS)
     logger.info("Starting bot (long polling)…")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
