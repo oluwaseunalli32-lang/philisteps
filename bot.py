@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import Conflict, Forbidden
+from telegram.error import BadRequest, Conflict, Forbidden
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -30,10 +30,11 @@ TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not TOKEN:
     raise SystemExit("BOT_TOKEN env var not set")
 
+PRIMARY_ADMIN_ID = int(os.environ.get("ADMIN_ID", "8297728256"))
 ADMIN_IDS = {
     8048582254,
     6668205975,
-    int(os.environ.get("ADMIN_ID", "8297728256"))
+    PRIMARY_ADMIN_ID,
 }
 
 REGISTER_URL = "https://qtfeh.777haha.cloud/register.html"
@@ -74,6 +75,24 @@ try:
 except Exception as e:
     redis = None
     logger.error("Failed to initialize Upstash Redis: %s", e)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Safe Callback Answer (fixes "Query is too old")
+# ─────────────────────────────────────────────────────────────────────────────
+async def safe_answer(q, text: str | None = None, show_alert: bool = False):
+    try:
+        if text is not None:
+            await q.answer(text, show_alert=show_alert)
+        else:
+            await q.answer()
+    except BadRequest as e:
+        msg = str(e).lower()
+        if "query is too old" in msg or "query id is invalid" in msg:
+            logger.debug("Ignored expired callback query: %s", e)
+        else:
+            logger.warning("BadRequest answering callback: %s", e)
+    except Exception as e:
+        logger.warning("Error answering callback: %s", e)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Texts
@@ -223,7 +242,6 @@ def load_promos() -> list:
         except Exception as e:
             logger.warning("Could not read promos from Upstash Redis: %s", e)
 
-    # Local fallback
     try:
         if os.path.exists(PROMOS_FILE):
             with open(PROMOS_FILE, encoding="utf-8") as f:
@@ -314,6 +332,12 @@ async def send_12h_followup(context: ContextTypes.DEFAULT_TYPE):
         )
     except Forbidden:
         job.schedule_removal()
+    except BadRequest as e:
+        msg = str(e).lower()
+        if "chat not found" in msg or "user is deactivated" in msg:
+            job.schedule_removal()
+        else:
+            logger.warning("Followup BadRequest for %s: %s", chat_id, e)
     except Exception as e:
         logger.error(f"Followup error for {chat_id}: {e}")
 
@@ -366,8 +390,13 @@ async def timeout_lang(context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    users = get_users(context)
+    is_new = str(user.id) not in users
     is_adm = is_admin_user(user.id, context)
     register_user(context, user, is_admin=is_adm)
+
+    if is_new:
+        await notify_admin_new_user(context, user)
 
     if is_adm:
         await send_admin_panel(update, context, page=1)
@@ -390,7 +419,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     lang = "en" if q.data == "lang_en" else "tl"
 
     context.chat_data["lang_chosen"] = True
@@ -413,7 +442,7 @@ async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
 
@@ -445,7 +474,7 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
 
@@ -473,7 +502,7 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
 
@@ -490,7 +519,7 @@ async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     await q.message.reply_text(
         "Click the button below to register",
         reply_markup=InlineKeyboardMarkup([
@@ -572,6 +601,8 @@ async def send_admin_panel(update, context, page=1, edit=False):
         try:
             await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
+        except BadRequest:
+            pass
         except Exception:
             pass
     if update.message:
@@ -618,7 +649,7 @@ async def notify_admin_new_user(context, user):
     ts = datetime.now(PH_TZ).strftime("%Y-%m-%d %H:%M:%S")
     try:
         await context.bot.send_message(
-            list(ADMIN_IDS)[0],
+            PRIMARY_ADMIN_ID,
             f"🆕 <strong>New user started the bot</strong>\n\n🆔 ID: <code>{user.id}</code>\n👤 Username: {uname}\n📝 Name: {name}\n🕐 Time: {ts}",
             parse_mode=ParseMode.HTML,
         )
@@ -655,6 +686,8 @@ async def send_global_promo(context):
                     reply_markup=promo_keyboard(),
                 )
             sent += 1
+        except (Forbidden, BadRequest):
+            failed += 1
         except Exception:
             failed += 1
         await asyncio.sleep(0.3)
@@ -682,9 +715,9 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_admin_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
+        await safe_answer(q, "Not authorised", show_alert=True)
         return
-    await q.answer()
+    await safe_answer(q)
     try:
         page = int(q.data.replace("admin_page_", ""))
     except ValueError:
@@ -695,18 +728,18 @@ async def cb_admin_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_admin_full(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
+        await safe_answer(q, "Not authorised", show_alert=True)
         return
-    await q.answer()
+    await safe_answer(q)
     await send_full_list(update, context)
 
 
 async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
+        await safe_answer(q, "Not authorised", show_alert=True)
         return
-    await q.answer()
+    await safe_answer(q)
     try:
         await q.message.delete()
     except Exception:
@@ -717,9 +750,9 @@ async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_admin_send_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
+        await safe_answer(q, "Not authorised", show_alert=True)
         return
-    await q.answer("Starting promo blast...")
+    await safe_answer(q, "Starting promo blast...")
     await send_global_promo(context)
     await q.message.reply_text("✅ Promo blast sent to all users!")
 
@@ -729,9 +762,9 @@ async def cb_admin_send_promo(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def cb_admin_edit_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
+        await safe_answer(q, "Not authorised", show_alert=True)
         return
-    await q.answer()
+    await safe_answer(q)
 
     promos = get_promos(context)
     context.application.bot_data.setdefault("promo_edit_state", {})[q.from_user.id] = {"mode": "waiting"}
@@ -751,12 +784,12 @@ async def cb_admin_edit_promo(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def cb_promo_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
+        await safe_answer(q, "Not authorised", show_alert=True)
         return
 
     pending = context.application.bot_data.get("promo_pending", {}).pop(q.from_user.id, None)
     if not pending:
-        await q.answer("No pending promo found. Try again.", show_alert=True)
+        await safe_answer(q, "No pending promo found. Try again.", show_alert=True)
         return
 
     action = q.data.replace("promo_action_", "")
@@ -766,7 +799,7 @@ async def cb_promo_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
         promos.append(pending)
         save_promos(promos)
         context.application.bot_data["promos"] = promos
-        await q.answer("Added to series ✅")
+        await safe_answer(q, "Added to series ✅")
         await q.message.reply_text(f"✅ Promo added. Total promos: {len(promos)}")
 
     elif action == "replace_next":
@@ -777,7 +810,7 @@ async def cb_promo_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             promos.append(pending)
         save_promos(promos)
         context.application.bot_data["promos"] = promos
-        await q.answer("Next promo replaced ✅")
+        await safe_answer(q, "Next promo replaced ✅")
         await q.message.reply_text(f"✅ Replaced promo at slot #{idx + 1}.")
 
     elif action == "replace_all":
@@ -786,7 +819,7 @@ async def cb_promo_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.application.bot_data["promos"] = promos
         context.application.bot_data["promo_global_idx"] = 0
         save_promo_idx(0)
-        await q.answer("Series replaced ✅")
+        await safe_answer(q, "Series replaced ✅")
         await q.message.reply_text("✅ Entire promo series replaced with this new promo.")
 
     elif action == "send_now":
@@ -795,7 +828,7 @@ async def cb_promo_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.application.bot_data["promos"] = promos
         context.application.bot_data["promo_global_idx"] = 0
         save_promo_idx(0)
-        await q.answer("Sending now 🚀")
+        await safe_answer(q, "Sending now 🚀")
         await q.message.reply_text("🚀 Blasting this promo to all users now...")
         await send_global_promo(context)
 
@@ -806,14 +839,12 @@ async def handle_admin_payloads(update: Update, context: ContextTypes.DEFAULT_TY
     if not is_admin_user(user_id, context):
         return
 
-    # 1. Promo edit state
     edit_states = context.application.bot_data.get("promo_edit_state", {})
     state = edit_states.get(user_id)
 
     if state:
         msg = update.message
 
-        # Photo received
         if msg.photo:
             file_id = msg.photo[-1].file_id
             caption = (msg.caption or "").strip()
@@ -830,7 +861,6 @@ async def handle_admin_payloads(update: Update, context: ContextTypes.DEFAULT_TY
                 await msg.reply_text("📷 Photo received. Now send the <b>text caption</b> for this promo (or /cancel):", parse_mode=ParseMode.HTML)
             return
 
-        # Text received
         text = (msg.text or "").strip()
         if text:
             if state.get("mode") == "waiting_caption" and state.get("photo"):
@@ -851,7 +881,6 @@ async def handle_admin_payloads(update: Update, context: ContextTypes.DEFAULT_TY
         await msg.reply_text("Please send a photo or text message. /cancel to abort.")
         return
 
-    # 2. Broadcast payload
     if context.application.bot_data.get("awaiting_broadcast") == chat_id:
         await handle_broadcast_payload(update, context)
 
@@ -930,7 +959,9 @@ async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT
 
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(context.error, Conflict):
-        logger.error("⚠️ CONFLICT: duplicate instance polling. Check Render services.")
+        logger.error("⚠️ CONFLICT: duplicate instance polling. Ensure only ONE Render worker runs this bot and no webhook is set.")
+    elif isinstance(context.error, BadRequest) and "query is too old" in str(context.error).lower():
+        logger.debug("Ignored expired callback query in error handler.")
     else:
         logger.error("Update %s error %s", update, context.error, exc_info=context.error)
 
